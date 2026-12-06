@@ -365,6 +365,42 @@ LAN2-only after a reboot if you need it.
 **Doctor reports a missing persistence layer**
 Run `python NokiaODU.py persist install` once after upgrading.
 
+**ODU reboots every few minutes and the web UI says "Not connected"**
+A hard reset (PMIC PON `HARD_RESET`) rather than a clean reboot, usually with
+`rmnet_data0` gone and the LAN dropping. On some units the optional pump module
+(`aod_dbpump.ko`) triggers this on the modem/PS_HOLD path. The switch + bridge
+fast path does not need it:
+
+```sh
+# root shell on the ODU
+A=/systemrw/offload
+mv -f $A/aod_dbpump.ko $A/aod_dbpump.ko.disabled
+rmmod aod_dbpump
+/usr/sbin/switch reg w 1962 0      # 0x7AA
+/usr/sbin/switch reg w 46 19600    # 0x2E = 0x4c90
+```
+
+The boot watcher then reports the pump as missing and leaves the switch/bridge
+fix in place. To go back to the full data-pump build, rename the file back and
+re-run `offload both`. Confirm the reset loop is gone by watching
+`cat /proc/uptime` for ten minutes.
+
+The dashboard's "Service" line is honest when `rmnet_data0` is absent: the
+cellular bearer really is down and comes back once the modem attaches after a
+clean boot. Check with `python NokiaODU.py status` rather than the label.
+
+**SSH is refused after a reset/reboot ("permission denied")**
+The unit is trusting a different key (an older bootstrap). Re-inject yours with
+the working web password:
+
+```powershell
+python NokiaODU.py --web-pass '...' 2      # option 1: bootstrap via web injection
+```
+
+The web login may also flip back to the toolkit alias after a boot, because the
+WebAccount keep hook re-applies it; the stock label password then stops working
+until the hook is removed.
+
 ---
 
 ## 10. Reversibility and stock reset

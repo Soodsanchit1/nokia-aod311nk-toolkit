@@ -3190,6 +3190,45 @@ def apply_ports(cfg: Cfg, mode: str, wording: str) -> None:
     after_fastpath(cfg, mode)
 
 
+def stable_mode(cfg: Cfg) -> None:
+    """Keep the untagged switch path, but stop loading the pump module.
+
+    On some units aod_dbpump.ko causes PS_HOLD hard resets; the 0x7AA / 0x2E
+    fix and the bridge do not need it.
+    """
+    step_header("STABLE MODE", "Switch + bridge, no pump",
+                "stops the reset loop without losing the untagged door")
+    panel("what changes", "reversible", [
+        two_col("1", "0x7AA stays 0x0", "both ports untagged", "green"),
+        two_col("2", "0x2E stays 0x4c90", "egress keep", "green"),
+        two_col("3", "aod_dbpump.ko -> .disabled", "no reload on boot", "amber"),
+        two_col("4", "rmmod aod_dbpump", "runtime unload", "amber"),
+        "",
+        two_col("i", "undo", "rename back + offload both", "dim"),
+    ])
+    if not confirm("disable the pump and keep the switch fast path?", True, cfg):
+        return
+    if cfg.dry:
+        return
+    script = (
+        "A=/systemrw/offload; "
+        "[ -f $A/aod_dbpump.ko ] && mv -f $A/aod_dbpump.ko $A/aod_dbpump.ko.disabled; "
+        "rmmod aod_dbpump; "
+        "/usr/sbin/switch reg w 1962 0; "
+        "/usr/sbin/switch reg w 46 19600; "
+        "/usr/sbin/switch reg r 1962; "
+        "/usr/sbin/switch reg r 46")
+    rc, out = ssh_run(cfg, script, timeout=60)
+    text = (out or "").lower()
+    if rc == 0 and "0x0" in text and "0x4c90" in text:
+        ok("stable mode on: pump off, 0x7AA=0x0, 0x2E=0x4c90")
+    elif rc == 0:
+        warn("pump disabled, but the register read-back looks different:")
+        info((out or "").strip().replace("\n", " | ")[:200])
+    else:
+        bad("could not reach the ODU over SSH: " + (out or "").strip()[:160])
+
+
 # ---------------------------------------------------------------------------
 # fresh-ODU door handling: stock = VLAN 1999 tagged, fast path = VLAN 0
 # ---------------------------------------------------------------------------
@@ -3406,6 +3445,7 @@ def step6(cfg: Cfg) -> None:
                   two_col("15", "Bench throughput", "pc / odu / both", "violet"),
                   two_col("16", "Load pump module", "kernel-checked", "teal"),
                   two_col("17", "Full deploy", "scripts + ko + apply", "green"),
+                  two_col("18", "Stable mode (no pump)", "stops reset loops", "red"),
                   two_col("0", "Back", "main menu", "red"),
               ])
         ch = ask_raw("select")
@@ -3467,6 +3507,8 @@ def step6(cfg: Cfg) -> None:
             if confirm("deploy scripts + pump module and apply the offload?",
                        True, cfg):
                 core_run(cfg, ["full", "--host", cfg.host])
+        elif ch == "18":
+            stable_mode(cfg)
         else:
             bad("no such option: " + ch)
             continue
@@ -3757,6 +3799,11 @@ def help_panel() -> None:
         "  step 6 reads uname -r and the module vermagic before touching the switch.",
         "  matching kernel -> pump + switch/bridge; mismatch -> register/bridge only.",
         "  the pump is the only kernel-dependent part; the 0x7AA/0x2E fix is not.",
+        "",
+        style("Unstable / rebooting ODU", "red", bold=True),
+        "  hard resets with no rmnet_data0 usually mean the pump module on this unit.",
+        "  mv /systemrw/offload/aod_dbpump.ko to .disabled, rmmod aod_dbpump:",
+        "  switch + bridge stay fixed and the boot watcher stops re-loading it.",
         "",
         style("Port modes (0x7AA)", "teal", bold=True),
         "  BOTH = 0x0   LAN1 only = 0x10   LAN2 only = 0x04   stock = 0x14",
