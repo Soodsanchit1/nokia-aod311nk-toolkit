@@ -365,6 +365,31 @@ LAN2-only after a reboot if you need it.
 **Doctor reports a missing persistence layer**
 Run `python NokiaODU.py persist install` once after upgrading.
 
+**The LAN looks dead for a minute after every reboot (expected)**
+The switch register is volatile: on boot the stock stack restores the tagged
+`0x7AA=0x14` / `0x2E=0x4c80` pair, so an untagged NIC gets no DHCP/HTTP until the
+boot watcher re-applies the fix. The timeline is roughly:
+
+| After boot | What happens |
+|---|---|
+| 0 – ~40 s | vendor stack brings up `eth0.1999`, `bridge0`, `sshd :22` (tagged door only) |
+| +30 s | watcher writes `0x7AA=0x0`, `0x2E=0x4c90`, loads the pump (~15 s) |
+| +~20 s | untagged door answers; the watcher bounces once per new client |
+
+Nothing is broken during that window, and no manual step is needed. To skip the
+wait, reach the ODU on the tagged door instead:
+
+```powershell
+python NokiaODU.py f            # PC NIC -> VLAN 1999, then revert
+```
+
+The post-stock delay is `OFFLOAD_DELAY` (default **30** seconds in
+`/systemrw/offload/offload-boot.sh`; it was 120). Lowering it shortens the
+window at the cost of less settling time for the vendor stack; raising it is
+safer on a slow modem attach. Only the first ~40 s (topology wait) is not
+tunable — the watcher refuses to touch the switch until `eth0.1999` is on
+`bridge0` and `sshd :22` listens, so it cannot fight the stock boot.
+
 **ODU reboots every few minutes and the web UI says "Not connected"**
 A hard reset (PMIC PON `HARD_RESET`) rather than a clean reboot, usually with
 `rmnet_data0` gone and the LAN dropping. On some units the optional pump module
