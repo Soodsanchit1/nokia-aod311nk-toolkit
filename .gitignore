@@ -1,0 +1,40 @@
+# secrets / credentials
+oduroot_key
+oduroot_key.pub
+id_rsa*
+*.pem
+*.key
+nokiaodu.json
+nokiaflow.json
+
+# local runtime state
+odu_untag_state.json
+odu_untag.log
+odu_toolkit_log.txt
+*.log
+
+# backups / dumps / firmware
+*.tar.gz
+*.tar
+*.tgz
+*.bin
+*.img
+NOKIA_ODU_FULL_DUMP_*
+odu_full_backup_*/
+snapshots/
+firmware/
+Misc/*.ko
+speed fix/
+
+# build output
+build/
+dist/
+__pycache__/
+*.pyc
+*.pyo
+*.spec
+*.exe
+
+# unrelated
+Shailesh Work/
+nul
