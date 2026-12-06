@@ -31,7 +31,10 @@ Usage:
   python NokiaODU.py --dry-run 1
   python NokiaODU.py doctor
 
-Credits: Sanchit Sood
+Credits:
+  Sanchit Sood
+  GitHub:  Soodsanchit1 (https://github.com/Soodsanchit1)
+  Discord: Soodsanchit1
 """
 
 from __future__ import annotations
@@ -3820,6 +3823,11 @@ def help_panel() -> None:
         "  no firmware flash, no mtd2/mtd33, never sets the WAN 'VLAN id'.",
         "  purge / factory-reset / fwswitch always ask; reset needs STOCK.",
         "  config: " + CONFIG_PATH,
+        "",
+        style("Credits", "green", bold=True),
+        "  Sanchit Sood",
+        "  GitHub:  Soodsanchit1 (https://github.com/Soodsanchit1)",
+        "  Discord: Soodsanchit1",
     ])
 
 
