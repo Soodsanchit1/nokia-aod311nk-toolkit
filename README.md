@@ -37,6 +37,13 @@ python NokiaODU.py 6
 # print the exact command without running anything
 python NokiaODU.py --dry-run 1
 
+# fresh-ODU door (VLAN 1999 -> VLAN 0)
+python NokiaODU.py f
+
+# the tool relaunches itself as administrator (one UAC prompt) so NIC/VLAN
+# changes need no second prompt; add --no-elevate to stay unelevated
+python NokiaODU.py --no-elevate
+
 # point at a different ODU
 python NokiaODU.py --host 192.168.0.2
 python NokiaODU.py --set-host 192.168.0.2
@@ -106,8 +113,9 @@ the config file.
 | 5 | Superadmin web login |
 | 6 | Network fast path, NIC, VLAN, routing, persistence, radio, bench |
 | 7 | Status, signal, radio, speed, boot log, MQTT, firmware, shell |
-| 8 | **Restore to stock**: purge every toolkit change, then deep factory reset |
+| 8 | **Restore to stock**: pre-fix switch values, purge, deep factory reset |
 | A | Set / remember the ODU IP or hostname |
+| F | Fresh-ODU door: VLAN 1999 tagged -> VLAN 0 untagged |
 | S | Device snapshot |
 | G | Guided wizard for steps 1-5 |
 | H | Help / about |
@@ -144,6 +152,44 @@ Health first, then ports, then persistence, then test/deploy:
 
 ---
 
+## 4b. Fresh ODU: VLAN 1999 -> VLAN 0
+
+A stock ODU is **not** reachable on an untagged port. The factory switch state is
+`0x7AA=0x14` (both LAN ports tagged-only), so the only door in is **VLAN 1999
+tagged**. After the fast path both ports accept untagged traffic and the PC must
+move to **VLAN 0**.
+
+The tool now handles both doors explicitly and prompts at each transition:
+
+| Situation | PC NIC | ODU | What the tool does |
+|---|---|---|---|
+| Fresh / reset ODU | VLAN 1999, priority 3 | `0x7AA=0x14` | `F` detects the tag, confirms the door, sends you to step 2 |
+| No answer at all | VLAN 0 | unknown | step 6 / step 2 offer the fresh-ODU guide |
+| After fast path | VLAN 1999 | `0x7AA=0x0` | offers to switch the PC to VLAN 0 (~15 s drop) |
+| Stock reset | switches back to 1999 | pre-fix values | retags the PC before the deep reset |
+
+```powershell
+python NokiaODU.py f        # or menu -> F
+```
+
+The panel shows the detected adapter, its current `RegVlanid`, and the order:
+
+```
+stock door (1999 tagged)  ->  bootstrap key  ->  root  ->  offload both
+                          ->  PC moves to VLAN 0  ->  untagged fast path
+```
+
+Notes:
+
+* The tag is read from the adapter itself (`RegVlanid`, `*PriorityVlanTag`), not
+  assumed from a saved file.
+* Setting the VLAN restarts the adapter, so the LAN drops for ~15-20 s. The
+  helper auto-rolls back if the ODU does not come back.
+* The ODU stays reachable on 1999 even after the fast path, so the tagged door
+  is always a fallback if the untagged client misbehaves.
+
+---
+
 ## 5. Kernel-aware fast path
 
 The RTL8367C switch register `0x7AA` (accept-frame-type) is **two bits per
@@ -158,6 +204,26 @@ LAN2 could not pass untagged traffic.
 | stock | `0x14` | both tagged-only (vendor state) |
 
 Single-port modes are **runtime-only**: boot persistence restores BOTH.
+
+### The pre-fix snapshot
+
+The tool does not guess the "before" state. On the first apply the root engine
+writes the values it found to `/systemrw/offload/orig-regs`; `8 Restore to stock`
+copies that pair to the PC (`odu_prefix_regs.json`) **before** the purge deletes
+it, then writes it back and verifies the read-back:
+
+```
+this unit, before any fix:   0x7AA=0x14   0x2E=0x4c80
+after the fast path:         0x7AA=0x0    0x2E=0x4c90
+```
+
+`0x2E` is **OR-ed**, not overwritten: this unit boots with `0x4c80`, and a fixed
+`0x4890` write would clear bits the vendor set. That is why the generic
+`0x7AA=0x10 / 0x2E=0x4890` constants from other builds are not forced here -
+`0x10` is only the intentional LAN1-only mode (`0x04` is LAN2-only).
+
+If SSH is already gone, the reset falls back to `0x14 / 0x4c80`, which is the
+vendor stock pair, and says so in the panel.
 
 ### Why the tool reads the kernel first
 
@@ -209,7 +275,9 @@ python NokiaODU.py 1-7                   # jump to one step
 python NokiaODU.py --host 192.168.0.1    # override ODU address
 python NokiaODU.py --set-host 192.168.0.2
 python NokiaODU.py --key .\oduroot_key doctor
-python NokiaODU.py --dry-run 8           # show purge + factory reset
+python NokiaODU.py --dry-run 8           # show the four reset stages
+python NokiaODU.py f                     # fresh-ODU VLAN 1999 guide
+python NokiaODU.py --no-elevate 6        # do not ask for admin rights
 python NokiaODU.py --no-color --ascii    # plain console / CI
 python NokiaODU.py --version
 ```
@@ -308,16 +376,21 @@ python NokiaODU.py revert --yes
 python NokiaODU.py persist remove
 ```
 
-`8 Restore ODU to stock` performs a **two-stage** reset:
+`8 Restore ODU to stock` performs a **four-stage** reset:
 
-1. `purge` - stops/disables the toolkit services, reverts the offload, removes
-   persistent files, boot hooks, injected keys, and superadmin/reset web
-   logins, and writes a backup archive on the PC;
-2. **deep factory reset** - erases the device configuration and reboots.
+1. **pre-fix switch values** - reads `/systemrw/offload/orig-regs` while SSH is
+   still up, saves it to `odu_prefix_regs.json`, writes the pair back and
+   verifies it (`0x7AA=0x14  0x2E=0x4c80` on the reference unit);
+2. `purge` - stops/disables the toolkit services, removes persistent files,
+   boot hooks, injected keys, and superadmin/reset web logins, and writes a
+   backup archive on the PC;
+3. **PC back to VLAN 1999** - the device is tagged-only again, so the NIC is
+   retagged before the reset or the ODU would disappear;
+4. **deep factory reset** - erases the configuration and reboots.
 
-The reset requires typing `STOCK`. After the purge stage Ethernet may drop, so
-finish the factory reset over the router/WiFi path. Backups stay on the PC and
-are git-ignored.
+The reset requires typing `STOCK`. Everything is reversible up to stage 4;
+after the reboot the unit is a fresh ODU and the flow starts again at step 2.
+Backups and the snapshot stay on the PC and are git-ignored.
 
 ---
 

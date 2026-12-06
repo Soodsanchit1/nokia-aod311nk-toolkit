@@ -9,6 +9,7 @@ nokiaflow.json
 
 # local runtime state
 odu_untag_state.json
+odu_prefix_regs.json
 odu_untag.log
 odu_toolkit_log.txt
 *.log

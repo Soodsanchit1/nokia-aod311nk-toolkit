@@ -46,6 +46,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import time
 import zlib
 
 FROZEN = bool(getattr(sys, "frozen", False))
@@ -2956,6 +2957,8 @@ def step2(cfg: Cfg) -> None:
                   two_col("2", "Install / repair persistent root",
                           "SSH may still be down", "blue"),
                   two_col("3", "Rotate SSH key", "fresh keypair", "violet"),
+                  two_col("4", "Fresh ODU over VLAN 1999",
+                          "can't reach it at all", "cyan"),
                   two_col("0", "Back", "main menu", "red"),
               ])
         ch = ask_raw("select")
@@ -2969,6 +2972,9 @@ def step2(cfg: Cfg) -> None:
             pause(cfg)
         elif ch == "3":
             inject_key(cfg, "fresh")
+            pause(cfg)
+        elif ch == "4":
+            fresh_odu_guide(cfg)
             pause(cfg)
         else:
             bad("no such option: " + ch)
@@ -3181,6 +3187,177 @@ def apply_ports(cfg: Cfg, mode: str, wording: str) -> None:
     if not confirm("apply the fast path and make %s?" % wording, True, cfg):
         return
     net_cmd(cfg, ["offload", mode, "--yes"])
+    after_fastpath(cfg, mode)
+
+
+# ---------------------------------------------------------------------------
+# fresh-ODU door handling: stock = VLAN 1999 tagged, fast path = VLAN 0
+# ---------------------------------------------------------------------------
+def pc_iface(cfg: Cfg) -> str:
+    ip = ip_towards(cfg.host)
+    if not ip:
+        return ""
+    try:
+        out = subprocess.run(
+            ["powershell", "-NoProfile", "-Command",
+             "(Get-NetIPAddress -IPAddress '%s' -ErrorAction SilentlyContinue)"
+             ".InterfaceAlias" % ip],
+            capture_output=True, text=True, timeout=20).stdout.strip()
+        return out
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def pc_vlan_state(cfg: Cfg) -> dict:
+    name = pc_iface(cfg)
+    if not name:
+        return {}
+    ps = (
+        "Get-NetAdapterAdvancedProperty -Name '%s' -ErrorAction SilentlyContinue "
+        "| Where-Object {$_.RegistryKeyword -in 'RegVlanid','*PriorityVlanTag'} "
+        "| ForEach-Object { \"$($_.RegistryKeyword)=$($_.RegistryValue)\" }"
+        % name)
+    try:
+        out = subprocess.run(["powershell", "-NoProfile", "-Command", ps],
+                             capture_output=True, text=True, timeout=20).stdout
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    st = {}
+    for line in (out or "").splitlines():
+        k, _, v = line.partition("=")
+        st[k.strip()] = v.strip().strip("{}")
+    st["_iface"] = name
+    return st
+
+
+def set_pc_vlan(cfg: Cfg, vlan: int, priority: int = 3) -> bool:
+    """Elevated NIC VLAN change (UAC). Restarts the adapter (~15 s drop)."""
+    name = pc_vlan_state(cfg).get("_iface") or pc_iface(cfg)
+    if not name:
+        bad("could not find the PC adapter that reaches the ODU")
+        return False
+    script = (
+        "$ErrorActionPreference='Stop'\r\n"
+        "$n=%r\r\n"
+        "Set-NetAdapterAdvancedProperty -Name $n -RegistryKeyword RegVlanid "
+        "-RegistryValue %d\r\n"
+        "Set-NetAdapterAdvancedProperty -Name $n -RegistryKeyword "
+        "'*PriorityVlanTag' -RegistryValue %d\r\n"
+        "Restart-NetAdapter -Name $n -Confirm:$false\r\n" % (name, vlan, priority))
+    fd, path = tempfile.mkstemp(prefix="nokiaodu_vlan_", suffix=".ps1")
+    os.close(fd)
+    try:
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(script)
+        warn("UAC will ask to restart the '%s' adapter - LAN drops ~15 s" % name)
+        rc = subprocess.call([
+            "powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command",
+            "Start-Process powershell -Verb RunAs -Wait -ArgumentList "
+            "'-NoProfile','-ExecutionPolicy','Bypass','-File','%s'" % path])
+        return rc == 0
+    finally:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
+
+def _tagged_state(cfg: Cfg) -> bool:
+    return pc_vlan_state(cfg).get("RegVlanid") == "1999"
+
+
+def set_pc_tagged(cfg: Cfg) -> None:
+    """Put the saved VLAN 1999 back, or set it directly when none is saved."""
+    if _tagged_state(cfg):
+        ok("the PC is already on VLAN 1999 (tagged)")
+        return
+    info("restoring the saved VLAN 1999 state via the NIC helper")
+    rc = core_run(cfg, ["retag", "--yes", "--host", cfg.host])
+    if rc == 0 and _tagged_state(cfg):
+        ok("PC NIC is now VLAN 1999 tagged")
+        return
+    warn("helper did not restore the tag; setting 1999 directly (UAC)")
+    if set_pc_vlan(cfg, 1999, 3):
+        ok("PC NIC set to VLAN 1999 (priority 3)")
+    else:
+        bad("could not set VLAN 1999 - do it manually in the adapter properties")
+
+
+def set_pc_untagged(cfg: Cfg) -> None:
+    """Fast path is live: move the PC from 1999 tagged to VLAN 0."""
+    if not _tagged_state(cfg):
+        ok("the PC is already untagged (VLAN 0)")
+        return
+    warn("the ODU now accepts untagged frames; the PC must be VLAN 0 too")
+    if confirm("switch this PC to VLAN 0 now? (NIC restarts, LAN drops ~15 s)",
+               True, cfg):
+        net_cmd(cfg, ["vlan", "clear", "--yes"])
+        _PROBE_CACHE["data"] = None
+
+
+def after_fastpath(cfg: Cfg, mode: str) -> None:
+    if mode != "both":
+        info("single-port mode keeps the other port stock; use VLAN 1999 on it")
+        return
+    if _tagged_state(cfg):
+        print()
+        warn("fast path is on: both ODU ports accept VLAN 0 (untagged)")
+        warn("this PC is still tagged VLAN 1999, so it cannot use the new path")
+        set_pc_untagged(cfg)
+    else:
+        ok("PC is already VLAN 0 - the untagged fast path should work now")
+
+
+def fresh_odu_guide(cfg: Cfg) -> None:
+    """Stock ODU: LAN ports are tagged-only until the fast path is applied."""
+    banner()
+    status_line(cfg)
+    step_header("FRESH ODU", "VLAN 1999 -> VLAN 0",
+                "stock switch = tagged door; fast path = untagged door")
+    st = pc_vlan_state(cfg)
+    iface = st.get("_iface") or "not detected"
+    vlan = st.get("RegVlanid", "?")
+    panel("door conditions", "read this before touching a fresh ODU", [
+        two_col("1", "Stock ODU: both LAN ports tagged-only", "0x7AA=0x14", "amber"),
+        two_col("2", "PC must be VLAN 1999 tagged to reach it", "Ethernet", "cyan"),
+        two_col("3", "After fast path, both ports accept VLAN 0", "0x7AA=0x0", "green"),
+        two_col("4", "Then the PC must be untagged (VLAN 0)", "recommended", "green"),
+        "",
+        two_col("i", "PC adapter", iface, "slate"),
+        two_col("i", "PC VLAN now", vlan, "cyan"),
+        two_col("i", "Order", "bootstrap -> root -> offload both -> untag", "dim"),
+    ])
+    if _tagged_state(cfg):
+        ok("this PC is tagged VLAN 1999 - correct for a stock ODU")
+        p = probe(cfg)
+        if p["443"] or p["22"]:
+            ok("the ODU answers on the tagged door - continue with step 2")
+        else:
+            warn("still no answer - wait for the reset/reboot to finish")
+        if confirm("switch this PC back to VLAN 0 later after offload both?",
+                   True, cfg):
+            info("use step 6 -> option 3, then the tool will offer the untag")
+        return
+
+    panel("choose", "current PC VLAN is %s" % vlan, [
+        two_col("1", "Set this PC to VLAN 1999 now", "UAC + ~15 s drop", "teal"),
+        two_col("2", "I will use the WiFi/router path", "keep untagged", "blue"),
+        two_col("0", "Back", "", "red"),
+    ])
+    ch = ask_raw("select")
+    if ch == "1":
+        set_pc_tagged(cfg)
+        _PROBE_CACHE["data"] = None
+        p = probe(cfg)
+        if p["443"] or p["22"]:
+            ok("ODU reachable on the tagged door - run step 2 next")
+        else:
+            info("no answer yet; if the ODU just reset, wait 2-5 minutes")
+    elif ch == "2":
+        info("keep the PC untagged and use the router/WiFi path to reach the ODU")
+        info("after 'offload both', Ethernet can be switched to VLAN 0")
+    else:
+        info("cancelled")
 
 
 def step6(cfg: Cfg) -> None:
@@ -3193,10 +3370,15 @@ def step6(cfg: Cfg) -> None:
                         "needs root SSH - run steps 1-4 first")
             panel("not reachable", "network module", [
                 two_col("!", "The ODU does not answer on :22 or :2227", "", "red"),
-                two_col("i", "Complete steps 1-4, then return here", "", "amber"),
+                two_col("i", "PC VLAN now",
+                        pc_vlan_state(cfg).get("RegVlanid", "?"), "cyan"),
+                two_col("i", "A fresh / stock ODU needs VLAN 1999 tagged", "",
+                        "amber"),
+                two_col("f", "Open the fresh-ODU VLAN 1999 guide", "", "violet"),
                 two_col("0", "Back", "", "red"),
             ])
-            ask_raw("press Enter to go back")
+            if ask_raw("Enter to go back, f for the VLAN guide").lower()[:1] == "f":
+                fresh_odu_guide(cfg)
             return
         step_header("STEP 6", "Network scripts (NokiaNet)",
                     "health -> LAN ports -> persistence -> test/deploy")
@@ -3391,23 +3573,123 @@ def guided_flow(cfg: Cfg) -> None:
     ok("guided flow finished")
 
 
-def stock_reset(cfg: Cfg) -> None:
-    """One-go wipe: remove every toolkit change, then deep factory reset."""
-    step_header("RESET", "Convert the ODU back to stock",
-                "remove all toolkit changes, then deep factory reset")
-    panel("this is irreversible", "type STOCK to continue", [
-        two_col("!", "persistent files, boot hooks, shadow bind", "purge", "red"),
-        two_col("!", "offload scripts + switch runtime changes", "purge", "red"),
-        two_col("!", "injected SSH keys", "purge", "red"),
-        two_col("!", "superadmin + reset web logins", "purge", "red"),
-        two_col("!", "device configuration (deep reset)", "factory-reset", "red"),
-        "",
-        two_col("i", "a backup stays here", "odu_full_backup_*.tar.gz", "amber"),
-        two_col("i", "Ethernet may drop after the purge step", "use WiFi/router path", "amber"),
-    ])
+# ---------------------------------------------------------------------------
+# pre-fix switch snapshot - "back to stock" puts back what was there before
+# ---------------------------------------------------------------------------
+PREFIX_PATH = os.path.join(WORKDIR, "odu_prefix_regs.json")
+# fallbacks only: the real values are read from /systemrw/offload/orig-regs
+PREFIX_FALLBACK = {"7aa": "0x14", "2e": "0x4c80"}
+
+
+def load_prefix_regs() -> dict:
+    try:
+        with open(PREFIX_PATH, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        if isinstance(data, dict) and data.get("7aa"):
+            return data
+    except (OSError, ValueError):
+        pass
+    return {}
+
+
+def save_prefix_regs(regs: dict) -> None:
+    try:
+        with open(PREFIX_PATH, "w", encoding="utf-8") as fh:
+            json.dump(regs, fh, indent=2)
+            fh.write("\n")
+    except OSError as exc:
+        info("could not save %s: %s" % (PREFIX_PATH, exc))
+
+
+def _hexnum(text: str) -> str:
+    m = re.search(r"0x[0-9a-fA-F]+", text or "")
+    return ("0x%x" % int(m.group(0), 16)) if m else ""
+
+
+def capture_prefix_regs(cfg: Cfg) -> dict:
+    """Copy the pre-fix 0x7AA / 0x2E values to the PC before they are lost.
+
+    The root engine records them in /systemrw/offload/orig-regs the first time
+    the fast path is applied. Purge deletes that folder, so the snapshot has to
+    be taken while SSH is still up.
+    """
+    saved = load_prefix_regs()
+    rc, out = ssh_run(cfg, (
+        "cat /systemrw/offload/orig-regs 2>/dev/null; echo; "
+        "/usr/sbin/switch reg r 1962 2>/dev/null | tail -1; "
+        "/usr/sbin/switch reg r 46 2>/dev/null | tail -1"), timeout=30)
+    lines = [l.strip() for l in (out or "").splitlines() if l.strip()]
+    regs = dict(PREFIX_FALLBACK)
+    regs["source"] = "fallback"
+    if rc == 0 and lines:
+        first = lines[0].split()
+        if len(first) >= 2 and first[0].lower().startswith("0x"):
+            regs = {"7aa": "0x%x" % int(first[0], 16),
+                    "2e": "0x%x" % int(first[1], 16), "source": "orig-regs"}
+        else:
+            vals = [v for v in (_hexnum(l) for l in lines) if v]
+            if len(vals) >= 2:
+                regs = {"7aa": vals[0], "2e": vals[1], "source": "live"}
+    elif saved:
+        regs = dict(saved)
+    regs["captured"] = time.strftime("%Y-%m-%d %H:%M:%S")
+    save_prefix_regs(regs)
+    return regs
+
+
+def restore_prefix_regs(cfg: Cfg, regs: dict) -> bool:
+    """Write the saved pre-fix values back and verify the read-back."""
+    want7 = int(regs.get("7aa", PREFIX_FALLBACK["7aa"]), 16)
+    want2e = int(regs.get("2e", PREFIX_FALLBACK["2e"]), 16)
     if cfg.dry:
         print("  " + style("[dry-run] ", "amber", bold=True)
-              + style("purge --yes  (then)  factory-reset --yes", "slate"))
+              + style("switch reg w 1962 %d ; switch reg w 46 %d"
+                      % (want7, want2e), "slate"))
+        return True
+    rc, out = ssh_run(cfg, (
+        "/usr/sbin/switch reg w 1962 %d >/dev/null 2>&1; "
+        "/usr/sbin/switch reg w 46 %d >/dev/null 2>&1; sleep 1; "
+        "/usr/sbin/switch reg r 1962 2>/dev/null | tail -1; "
+        "/usr/sbin/switch reg r 46 2>/dev/null | tail -1"
+        % (want7, want2e)), timeout=40)
+    got = [v for v in (_hexnum(l) for l in (out or "").splitlines()) if v]
+    if rc == 0 and len(got) >= 2:
+        if int(got[0], 16) == want7 and int(got[1], 16) == want2e:
+            ok("switch restored to the pre-fix state: 0x7AA=%s  0x2E=%s"
+               % (got[0], got[1]))
+            return True
+        warn("read-back is 0x7AA=%s 0x2E=%s (wanted 0x%x 0x%x)"
+             % (got[0], got[1], want7, want2e))
+        return False
+    warn("could not write the switch registers over SSH")
+    return False
+
+
+def stock_reset(cfg: Cfg) -> None:
+    """One-go wipe: pre-fix switch values, purge, then a deep factory reset."""
+    step_header("RESET", "Convert the ODU back to stock",
+                "pre-fix switch values -> purge -> deep factory reset")
+    regs = capture_prefix_regs(cfg)
+    panel("this is irreversible", "type STOCK to continue", [
+        two_col("1", "switch back to its pre-fix values",
+                "0x7AA=%s   0x2E=%s" % (regs["7aa"], regs["2e"]), "amber"),
+        two_col("2", "purge every toolkit change",
+                "files, hooks, keys, logins", "red"),
+        two_col("3", "put this PC back on VLAN 1999", "the stock tagged door", "cyan"),
+        two_col("4", "deep factory reset + reboot", "erases the configuration", "red"),
+        "",
+        two_col("i", "snapshot source", regs.get("source", "?"), "dim"),
+        two_col("i", "snapshot file", PREFIX_PATH, "dim"),
+        two_col("i", "a backup stays here", "odu_full_backup_*.tar.gz", "amber"),
+    ])
+    if cfg.dry:
+        for line in ("switch reg w 1962 %d" % int(regs["7aa"], 16),
+                     "switch reg w 46 %d" % int(regs["2e"], 16),
+                     "purge --yes",
+                     "PC NIC -> VLAN 1999 (tagged)",
+                     "factory-reset --yes"):
+            print("  " + style("[dry-run] ", "amber", bold=True)
+                  + style(line, "slate"))
         return
     ensure_web_pass(cfg, required=True)
     try:
@@ -3421,7 +3703,12 @@ def stock_reset(cfg: Cfg) -> None:
         return
 
     print()
-    info("stage 1/2: removing every persistent toolkit change (purge)")
+    info("stage 1/4: restoring the switch values from before the fix")
+    if not restore_prefix_regs(cfg, regs):
+        warn("continuing; purge still tries to revert the switch state")
+
+    print()
+    info("stage 2/4: removing every persistent toolkit change (purge)")
     rc = core_run(cfg, ["purge", "--yes", "--host", cfg.host])
     _PROBE_CACHE["data"] = None
     if rc != 0:
@@ -3432,23 +3719,33 @@ def stock_reset(cfg: Cfg) -> None:
             return
 
     print()
-    bad("stage 2/2: DEEP factory reset reboots the ODU and erases its config.")
-    info("the web UI must be reachable (router/WiFi path is safest now).")
+    info("stage 3/4: this PC goes back to VLAN 1999 (stock tagged door)")
+    set_pc_tagged(cfg)
+    _PROBE_CACHE["data"] = None
+    for _ in range(12):
+        if port_up(cfg.host, 443):
+            break
+        time.sleep(3)
+
+    print()
+    bad("stage 4/4: DEEP factory reset reboots the ODU and erases its config.")
+    info("the web UI must be reachable (tagged door or router/WiFi path).")
     if not confirm("run the deep factory reset now?", False, cfg,
                    forceable=False):
         info("stopped after purge; run: factory-reset when ready")
         return
     core_run(cfg, ["factory-reset", "--host", cfg.host, "--yes"])
-    info("after it reboots, use the stock login from the device label")
-    info("the key and all persistence are gone; re-run step 2 to start over")
+    info("after the reboot it is a fresh ODU: PC on VLAN 1999, stock login")
+    info("start again at step 2; after the fast path the tool offers VLAN 0")
 
 
 def help_panel() -> None:
     banner()
     panel("HELP / ABOUT", "NokiaODU " + VERSION, [
         two_col("1-7", "the guided flow, in order", "", "brand"),
-        two_col("8", "restore the ODU to stock", "purge + factory reset", "red"),
-        two_col("A", "set the ODU IP / hostname", "saved to nokiaflow.json", "cyan"),
+        two_col("8", "restore the ODU to stock", "pre-fix regs + reset", "red"),
+        two_col("A", "set the ODU IP / hostname", "saved to nokiaodu.json", "cyan"),
+        two_col("F", "fresh ODU door", "VLAN 1999 -> VLAN 0", "violet"),
         two_col("S", "device snapshot (NokiaNet net)", "", "cyan"),
         two_col("G", "run steps 1-5 as a wizard", "", "green"),
         two_col("H", "this help", "", "magenta"),
@@ -3493,8 +3790,9 @@ def main_menu(cfg: Cfg) -> None:
                   two_col("6", "Network scripts (NokiaNet)", "fast path / VLAN", "teal"),
                   two_col("7", "Other tools", "status / modem / fw", "slate"),
                   style(("-" if ASCII else "─") * INNER, "dim"),
-                  two_col("8", "Restore ODU to stock", "purge + factory reset", "red"),
+                  two_col("8", "Restore ODU to stock", "pre-fix regs + reset", "red"),
                   two_col("A", "Set ODU IP / host", cfg.host, "cyan"),
+                  two_col("F", "Fresh ODU door", "VLAN 1999 -> VLAN 0", "violet"),
                   two_col("S", "Device snapshot", "NokiaNet net", "cyan"),
                   two_col("G", "Guided full flow (1 → 5)", "wizard", "green"),
                   two_col("H", "Help / about", "", "magenta"),
@@ -3525,6 +3823,9 @@ def main_menu(cfg: Cfg) -> None:
             pause(cfg)
         elif ch in ("a", "host", "ip"):
             set_host(cfg)
+            pause(cfg)
+        elif ch in ("f", "fresh", "vlan", "vlan1999"):
+            fresh_odu_guide(cfg)
             pause(cfg)
         elif ch in ("s", "snapshot"):
             net_cmd(cfg, ["net"])
@@ -3581,6 +3882,8 @@ def build_parser() -> argparse.ArgumentParser:
                     help="print the underlying command, do not run it")
     ap.add_argument("--ascii", action="store_true", help="ASCII borders only")
     ap.add_argument("--no-color", action="store_true", help="disable colour")
+    ap.add_argument("--no-elevate", action="store_true",
+                    help="do not relaunch as administrator")
     ap.add_argument("--color", choices=["auto", "always", "never"], default="auto")
     ap.add_argument("--version", action="version", version="NokiaODU " + VERSION)
     ap.add_argument("target", nargs="?", default=None,
@@ -3621,6 +3924,48 @@ def run_embedded(name: str, args: list[str]) -> int:
     return 0
 
 
+# ---------------------------------------------------------------------------
+# administrator relaunch - NIC / VLAN changes then need no second UAC prompt
+# ---------------------------------------------------------------------------
+def is_admin() -> bool:
+    if os.name != "nt":
+        return True
+    try:
+        import ctypes
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except Exception:
+        return True
+
+
+def ensure_admin(argv: list[str]) -> None:
+    """Relaunch this tool elevated (one UAC prompt) when it is not admin."""
+    if os.name != "nt" or os.environ.get("NOKIAODU_ELEVATED") == "1":
+        return
+    if is_admin():
+        return
+    try:
+        import ctypes
+    except Exception:
+        return
+    if FROZEN:
+        exe, base = sys.executable, [sys.executable]
+    else:
+        exe, base = sys.executable, [sys.executable, os.path.abspath(__file__)]
+    params = subprocess.list2cmdline(base + list(argv))
+    os.environ["NOKIAODU_ELEVATED"] = "1"
+    print("  " + style("asking Windows for administrator rights "
+                       "(one UAC prompt) ...", "amber"))
+    try:
+        rc = int(ctypes.windll.shell32.ShellExecuteW(
+            None, "runas", exe, params, WORKDIR, 1))
+    except Exception as exc:  # noqa: BLE001
+        info("could not self-elevate: %s" % exc)
+        return
+    if rc > 32:
+        raise SystemExit(0)
+    print("  " + style("elevation refused - continuing without admin", "amber"))
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     if argv[:1] == ["--run-script"] and len(argv) >= 2:
@@ -3628,6 +3973,12 @@ def main(argv: list[str] | None = None) -> int:
     a = build_parser().parse_args(argv)
     color = "never" if a.no_color else a.color
     init_console(color, a.ascii)
+    wants_pc = a.target is None or a.target.lower() in (
+        "menu", "ui", "1", "2", "3", "4", "5", "6", "7", "8", "stock",
+        "reset", "wipe", "a", "host", "set-host", "ip", "g", "guided",
+        "f", "fresh", "vlan", "nic", "route", "untag", "retag")
+    if not getattr(a, "no_elevate", False) and wants_pc:
+        ensure_admin(argv)
     saved = load_config()
     key = a.key or saved.get("key") or DEFAULT_KEY
     if not os.path.isfile(key) and os.path.isfile(DEFAULT_KEY):
@@ -3690,6 +4041,14 @@ def main(argv: list[str] | None = None) -> int:
         status_line(cfg)
         try:
             set_host(cfg)
+        except KeyboardInterrupt:
+            print()
+        return 0
+    if t in ("f", "fresh", "vlan1999"):
+        banner()
+        status_line(cfg)
+        try:
+            fresh_odu_guide(cfg)
         except KeyboardInterrupt:
             print()
         return 0
