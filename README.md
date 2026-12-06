@@ -17,6 +17,13 @@ firmware images. The root and network engines are embedded inside
 > registers and boot persistence. Only the explicit stock reset is destructive;
 > everything else is designed to be reversible.
 
+> **Disclaimer - ISP-owned equipment.** The Nokia AOD311NK ODU may be the
+> property of your internet service provider (ISP). Rooting, modifying, or
+> reconfiguring ISP-owned hardware may breach your service agreement, warranty,
+> or local law. You are solely liable for any damage, service disruption,
+> account action, or legal consequence. Use this toolkit only on hardware you
+> own or have explicit permission to modify. No warranty; use at your own risk.
+
 **Credit: Sanchit Sood**
 
 ---

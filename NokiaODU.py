@@ -31,6 +31,15 @@ Usage:
   python NokiaODU.py --dry-run 1
   python NokiaODU.py doctor
 
+Disclaimer:
+  This toolkit is provided for educational and authorized use only.
+  The AOD311NK ODU may be the property of your internet service provider
+  (ISP). Rooting, modifying, or reconfiguring ISP-owned equipment may
+  breach your service agreement, warranty, or local law. You are solely
+  liable for any damage, service disruption, account action, or legal
+  consequence. Use only on hardware you own or have explicit permission
+  to modify. No warranty; use at your own risk.
+
 Credits:
   Sanchit Sood
   GitHub:  Soodsanchit1 (https://github.com/Soodsanchit1)
@@ -3839,6 +3848,13 @@ def help_panel() -> None:
         "  no firmware flash, no mtd2/mtd33, never sets the WAN 'VLAN id'.",
         "  purge / factory-reset / fwswitch always ask; reset needs STOCK.",
         "  config: " + CONFIG_PATH,
+        "",
+        style("Disclaimer", "red", bold=True),
+        "  ISP-owned / rented ODU: modifying it may breach your service",
+        "  agreement, warranty, or local law. You are solely liable for any",
+        "  damage, service disruption, account action, or legal consequence.",
+        "  Use only on hardware you own or are explicitly authorized to modify.",
+        "  No warranty. Use at your own risk.",
         "",
         style("Credits", "green", bold=True),
         "  Sanchit Sood",
