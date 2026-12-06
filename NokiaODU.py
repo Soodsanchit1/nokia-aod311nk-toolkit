@@ -34,7 +34,7 @@ Usage:
 Credits:
   Sanchit Sood
   GitHub:  Soodsanchit1 (https://github.com/Soodsanchit1)
-  Discord: Soodsanchit1
+  Discord: bossbaby0107
 """
 
 from __future__ import annotations
@@ -2481,6 +2481,22 @@ def banner() -> None:
             print("  " + gradient(line, "brand", "accent"))
     print("  " + style("AOD311NK  ·  root & network flow  ·  single-file toolkit",
                        "dim"))
+    b = BOX[ASCII]
+    if ASCII or not COLOR:
+        row = "TOOL BY  -  Soodsanchit1 (GitHub)  |  bossbaby0107 (Discord)"
+    else:
+        row = (style("TOOL BY", "brand", bold=True)
+               + "  " + style("\u2014", "dim") + "  "
+               + style("Soodsanchit1", "brand", bold=True)
+               + " " + style("(GitHub)", "dim")
+               + "  " + style("\u00b7", "dim") + "  "
+               + style("bossbaby0107", "accent", bold=True)
+               + " " + style("(Discord)", "dim"))
+    print("  " + style(b["tl"] + b["h"] * (W - 2) + b["tr"], "slate", dim=True))
+    print("  " + style(b["v"], "slate", dim=True) + " " + row
+          + " " * max(0, INNER - vlen(row)) + " "
+          + style(b["v"], "slate", dim=True))
+    print("  " + style(b["bl"] + b["h"] * (W - 2) + b["br"], "slate", dim=True))
     print()
 
 
@@ -3827,7 +3843,7 @@ def help_panel() -> None:
         style("Credits", "green", bold=True),
         "  Sanchit Sood",
         "  GitHub:  Soodsanchit1 (https://github.com/Soodsanchit1)",
-        "  Discord: Soodsanchit1",
+        "  Discord: bossbaby0107",
     ])
 
 
